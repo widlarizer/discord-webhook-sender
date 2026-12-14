@@ -2,12 +2,16 @@ package com.yourname.webhooksender;
 
 import android.app.Activity;
 import android.app.AlertDialog;
+import android.content.Intent;
 import android.content.SharedPreferences;
+import android.database.Cursor;
 import android.graphics.Insets;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
+import android.provider.OpenableColumns;
 import android.text.InputType;
+import android.text.TextUtils;
 import android.view.Gravity;
 import android.view.View;
 import android.view.WindowInsets;
@@ -21,10 +25,7 @@ import android.widget.Toast;
 import org.json.JSONArray;
 import org.json.JSONObject;
 
-import java.io.OutputStream;
-import java.net.HttpURLConnection;
-import java.net.URI;
-import java.nio.charset.StandardCharsets;
+import java.io.InputStream;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.ExecutorService;
@@ -33,13 +34,17 @@ import java.util.concurrent.Executors;
 public class MainActivity extends Activity {
     private static final int MATCH = LinearLayout.LayoutParams.MATCH_PARENT;
     private static final int WRAP = LinearLayout.LayoutParams.WRAP_CONTENT;
+    private static final int PICK_FILE = 1;
 
     private final List<String[]> hooks = new ArrayList<>(); // each entry: {name, url}
     private final ExecutorService io = Executors.newSingleThreadExecutor();
     private ArrayAdapter<String> adapter;
     private Spinner picker;
     private EditText message;
+    private Button attach;
     private Button send;
+    private Uri file;
+    private String fileName;
 
     @Override
     protected void onCreate(Bundle state) {
@@ -62,6 +67,10 @@ public class MainActivity extends Activity {
         message.setGravity(Gravity.TOP | Gravity.START);
         message.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_MULTI_LINE
                 | InputType.TYPE_TEXT_FLAG_CAP_SENTENCES);
+        attach = button("", v -> pickOrRemoveFile());
+        attach.setAllCaps(false);
+        attach.setSingleLine();
+        attach.setEllipsize(TextUtils.TruncateAt.MIDDLE);
         send = button("Send", v -> send());
 
         LinearLayout root = new LinearLayout(this);
@@ -69,6 +78,7 @@ public class MainActivity extends Activity {
         root.setPadding(pad, pad, pad, pad);
         root.addView(row, new LinearLayout.LayoutParams(MATCH, WRAP));
         root.addView(message, new LinearLayout.LayoutParams(MATCH, 0, 1f));
+        root.addView(attach, new LinearLayout.LayoutParams(MATCH, WRAP));
         root.addView(send, new LinearLayout.LayoutParams(MATCH, WRAP));
         if (Build.VERSION.SDK_INT >= 35) { // Android 15+ draws edge-to-edge: keep clear of bars and keyboard
             root.setOnApplyWindowInsetsListener((v, insets) -> {
@@ -80,6 +90,22 @@ public class MainActivity extends Activity {
         }
         setContentView(root);
         load();
+        if (state == null) setFile(null, null);
+        else setFile(state.getParcelable("file"), state.getString("fileName"));
+    }
+
+    @Override
+    protected void onSaveInstanceState(Bundle state) {
+        super.onSaveInstanceState(state);
+        state.putParcelable("file", file);
+        state.putString("fileName", fileName);
+    }
+
+    @Override
+    protected void onActivityResult(int request, int result, Intent data) {
+        super.onActivityResult(request, result, data);
+        if (request != PICK_FILE || result != RESULT_OK) return;
+        setFile(data.getData(), displayName(data.getData()));
     }
 
     @Override
@@ -131,42 +157,69 @@ public class MainActivity extends Activity {
                 .show();
     }
 
+    private void pickOrRemoveFile() {
+        if (file != null) { setFile(null, null); return; }
+        startActivityForResult(new Intent(Intent.ACTION_GET_CONTENT)
+                .addCategory(Intent.CATEGORY_OPENABLE)
+                .setType("*/*"), PICK_FILE);
+    }
+
+    private void setFile(Uri uri, String name) {
+        file = uri;
+        fileName = name;
+        attach.setText(uri == null ? "Attach file" : "Remove " + name);
+    }
+
+    private String displayName(Uri uri) {
+        String[] columns = {OpenableColumns.DISPLAY_NAME};
+        try (Cursor c = getContentResolver().query(uri, columns, null, null, null)) {
+            if (c != null && c.moveToFirst() && !c.isNull(0)) return c.getString(0);
+        }
+        return uri.getLastPathSegment();
+    }
+
+    private void setSending(boolean sending) {
+        attach.setEnabled(!sending);
+        send.setEnabled(!sending);
+    }
+
+    private int post(String url, String text, Uri uri, String name) throws Exception {
+        // "text" suits Slack/most webhooks, "content" suits Discord; others ignore the extra key.
+        String json = new JSONObject().put("text", text).put("content", text).toString();
+        if (uri == null) return Webhook.postJson(url, json);
+        String type = getContentResolver().getType(uri);
+        try (InputStream in = getContentResolver().openInputStream(uri)) {
+            return Webhook.postFile(url, json, name, type == null ? "application/octet-stream" : type, in);
+        }
+    }
+
     private void send() {
         int i = picker.getSelectedItemPosition();
         String text = message.getText().toString();
         if (i < 0 || i >= hooks.size()) { toast("Add a webhook first"); return; }
-        if (text.trim().isEmpty()) { toast("Nothing to send"); return; }
+        if (text.trim().isEmpty() && file == null) { toast("Nothing to send"); return; }
         String url = hooks.get(i)[1];
         prefs().edit().putInt("selected", i).apply();
-        send.setEnabled(false);
+        Uri uri = file;
+        String name = fileName;
+        setSending(true);
 
         io.execute(() -> {
             String result;
-            HttpURLConnection c = null;
             try {
-                // "text" suits Slack/most webhooks, "content" suits Discord; others ignore the extra key.
-                byte[] body = new JSONObject().put("text", text).put("content", text)
-                        .toString().getBytes(StandardCharsets.UTF_8);
-                c = (HttpURLConnection) URI.create(url).toURL().openConnection();
-                c.setRequestMethod("POST");
-                c.setConnectTimeout(10_000);
-                c.setReadTimeout(15_000);
-                c.setDoOutput(true);
-                c.setFixedLengthStreamingMode(body.length);
-                c.setRequestProperty("Content-Type", "application/json; charset=utf-8");
-                try (OutputStream out = c.getOutputStream()) { out.write(body); }
-                int code = c.getResponseCode();
+                int code = post(url, text, uri, name);
                 result = code >= 200 && code < 300 ? null : "Failed: HTTP " + code;
             } catch (Exception e) {
                 result = "Failed: " + e.getClass().getSimpleName();
-            } finally {
-                if (c != null) c.disconnect();
             }
             String error = result;
             runOnUiThread(() -> {
                 if (isDestroyed()) return;
-                send.setEnabled(true);
-                if (error == null) { message.setText(""); toast("Sent"); } else toast(error);
+                setSending(false);
+                if (error != null) { toast(error); return; }
+                message.setText("");
+                setFile(null, null);
+                toast("Sent");
             });
         });
     }
