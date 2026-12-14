@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Webhook Sender</string>
+    <color name="ic_launcher_background">#FF3F51B5</color>
+    <style name="AppTheme" parent="@android:style/Theme.Material.Light.NoActionBar">
+        <item name="android:statusBarColor">#FFFAFAFA</item>
+        <item name="android:windowLightStatusBar">true</item>
+    </style>
+</resources>
